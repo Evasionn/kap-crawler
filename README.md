@@ -103,7 +103,7 @@ Initialize the crawler.
 Fetch fund announcements from KAP.
 
 **Parameters:**
-- `from_date`: Start date in YYYY-MM-DD format (default: 30 days ago)
+- `from_date`: Start date in YYYY-MM-DD format (default: 365 days ago)
 - `to_date`: End date in YYYY-MM-DD format (default: today)
 - `fund_type_list`: List of fund types (e.g., `["YF"]`, `["BYF"]`, etc.) (default: `["YF"]`)
 - `limit`: Maximum number of announcements to return (None = all)
@@ -116,7 +116,7 @@ Fetch fund announcements from KAP.
 Fetch company announcements from KAP.
 
 **Parameters:**
-- `from_date`: Start date in YYYY-MM-DD format (default: 30 days ago)
+- `from_date`: Start date in YYYY-MM-DD format (default: 365 days ago)
 - `to_date`: End date in YYYY-MM-DD format (default: today)
 - `member_type`: Member type (default: "IGS" - İşlem Gören Şirketler)
 - `limit`: Maximum number of announcements to return (None = all)

@@ -3,7 +3,7 @@
 # pylint: disable=redefined-outer-name
 
 __version__ = "0.1.0"
-__all__ = ["Crawler", "__version__"]
+__all__ = ["Crawler", "KapApiError", "__version__"]
 
 
 def __getattr__(name):
@@ -12,6 +12,10 @@ def __getattr__(name):
         from kap.crawler import Crawler
 
         return Crawler
+    if name == "KapApiError":
+        from kap.crawler import KapApiError
+
+        return KapApiError
 
     raise AttributeError(f"module {__name__} has no attribute {name}")
 

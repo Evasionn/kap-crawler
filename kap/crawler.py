@@ -12,6 +12,29 @@ from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
+# KAP returns at most this many rows per query, without any pagination token.
+MAX_RESULTS_PER_QUERY = 2000
+# Longest date range sent in a single query.
+MAX_WINDOW_DAYS = 30
+
+
+class KapApiError(Exception):
+    """KAP could not be reached or answered with something unusable."""
+
+
+def _split_codes(value) -> List[str]:
+    """Normalise a KAP code field (None, "AAA, BBB" or a list) to a list of codes."""
+    if not value:
+        return []
+    parts = value if isinstance(value, list) else [value]
+    codes = []
+    for part in parts:
+        for code in re.split(r"[,;\s]+", str(part)):
+            code = code.strip("[]'\"")
+            if code and code not in codes:
+                codes.append(code)
+    return codes
+
 
 class Crawler:
     """Simple KAP announcement crawler.
@@ -47,6 +70,66 @@ class Crawler:
             time.sleep(self.request_delay - elapsed)
         self.last_request_time = time.time()
     
+    def _post_criteria(self, path: str, payload: Dict, max_retries: int = 2) -> List[Dict]:
+        """POST a byCriteria query and return its rows.
+        
+        Raises:
+            KapApiError: If no valid answer was received after all retries
+        """
+        error = ""
+        for attempt in range(max_retries + 1):
+            if attempt:
+                time.sleep(5 * attempt)
+            self._enforce_rate_limit()
+            try:
+                response = self.session.post(
+                    f"{self.root_url}{path}",
+                    json=payload,
+                    timeout=self.timeout
+                )
+                if response.ok:
+                    data = response.json()
+                    if isinstance(data, list):
+                        return data
+                    error = f"unexpected response: {str(data)[:200]}"
+                else:
+                    error = f"HTTP {response.status_code}"
+            except (requests.RequestException, ValueError) as e:
+                error = str(e)
+            logger.warning(f"KAP query {path} failed (attempt {attempt + 1}/{max_retries + 1}): {error}")
+        raise KapApiError(f"KAP query {path} failed: {error}")
+    
+    def _query_range(self, path: str, payload: Dict, from_date: str, to_date: str) -> List[Dict]:
+        """Query a date range in windows, splitting any window that hits the row cap."""
+        start = datetime.strptime(from_date, "%Y-%m-%d").date()
+        end = datetime.strptime(to_date, "%Y-%m-%d").date()
+        
+        # Newest window first, so that callers using a limit get the latest rows
+        windows = []
+        while start <= end:
+            window_end = min(start + timedelta(days=MAX_WINDOW_DAYS - 1), end)
+            windows.append((start, window_end))
+            start = window_end + timedelta(days=1)
+        
+        rows = {}
+        while windows:
+            window_start, window_end = windows.pop()
+            data = self._post_criteria(path, {
+                **payload,
+                "fromDate": window_start.isoformat(),
+                "toDate": window_end.isoformat(),
+            })
+            if len(data) >= MAX_RESULTS_PER_QUERY:
+                if window_start < window_end:
+                    middle = window_start + (window_end - window_start) // 2
+                    windows.append((window_start, middle))
+                    windows.append((middle + timedelta(days=1), window_end))
+                    continue
+                logger.warning(f"KAP row cap reached for the single day {window_start}, some rows are missing")
+            for item in data:
+                rows[item.get("disclosureIndex")] = item
+        return list(rows.values())
+    
     def fetch_fund_announcements(
         self,
         from_date: Optional[str] = None,
@@ -66,9 +149,10 @@ class Crawler:
         
         Returns:
             List of fund announcement dictionaries
-        """
-        self._enforce_rate_limit()
         
+        Raises:
+            KapApiError: If KAP could not be queried
+        """
         # Set default dates if not provided
         if to_date is None:
             to_date = datetime.now().strftime("%Y-%m-%d")
@@ -78,11 +162,7 @@ class Crawler:
         if fund_type_list is None:
             fund_type_list = ["YF"]  # Default to Yatırım Fonları
         
-        api_url = f"{self.root_url}/tr/api/disclosure/funds/byCriteria"
-        
         payload = {
-            "fromDate": from_date,
-            "toDate": to_date,
             "fundTypeList": fund_type_list,
             "mkkMemberOidList": [],
             "fundOidList": [],
@@ -95,27 +175,10 @@ class Crawler:
             "srcCategory": ""
         }
         
-        try:
-            response = self.session.post(
-                api_url,
-                json=payload,
-                timeout=self.timeout
-            )
-            
-            if response.ok:
-                data = response.json()
-                if isinstance(data, list):
-                    announcements = self._parse_fund_announcements(data, limit, fetch_attachments)
-                    logger.info(f"Fetched {len(announcements)} fund announcements from API")
-                    return announcements
-                else:
-                    logger.warning(f"Unexpected API response format: {type(data)}")
-            else:
-                logger.error(f"API request failed with status {response.status_code}")
-        except Exception as e:
-            logger.error(f"Error fetching fund announcements: {e}")
-        
-        return []
+        data = self._query_range("/tr/api/disclosure/funds/byCriteria", payload, from_date, to_date)
+        announcements = self._parse_fund_announcements(data, limit, fetch_attachments)
+        logger.info(f"Fetched {len(announcements)} fund announcements from API")
+        return announcements
     
     def _parse_fund_announcements(self, data: list, limit: Optional[int], fetch_attachments: bool = False) -> List[Dict]:
         """Parse fund announcement API response.
@@ -158,7 +221,7 @@ class Crawler:
             detail_pdf_url = f"{self.root_url}/tr/api/BildirimPdf/{disclosure_index}"
             
             # Check for attachments
-            attachment_count = item.get("attachmentCount", 0)
+            attachment_count = item.get("attachmentCount") or 0
             has_attachment = attachment_count > 0
             attachment_pdf_urls = []
             
@@ -167,13 +230,7 @@ class Crawler:
                 attachment_pdf_urls = self._fetch_attachment_urls(str(disclosure_index))
             
             # Extract related stocks
-            related_stocks = item.get("relatedStocks")
-            related_companies = []
-            if related_stocks:
-                if isinstance(related_stocks, list):
-                    related_companies = related_stocks
-                elif isinstance(related_stocks, str):
-                    related_companies = [related_stocks]
+            related_companies = _split_codes(item.get("relatedStocks"))
             
             announcement = {
                 "announcement_id": str(disclosure_index),
@@ -214,20 +271,17 @@ class Crawler:
         
         Returns:
             List of company announcement dictionaries
-        """
-        self._enforce_rate_limit()
         
+        Raises:
+            KapApiError: If KAP could not be queried
+        """
         # Set default dates if not provided
         if to_date is None:
             to_date = datetime.now().strftime("%Y-%m-%d")
         if from_date is None:
             from_date = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
         
-        api_url = f"{self.root_url}/tr/api/disclosure/members/byCriteria"
-        
         payload = {
-            "fromDate": from_date,
-            "toDate": to_date,
             "memberType": member_type,
             "mkkMemberOidList": [],
             "inactiveMkkMemberOidList": [],
@@ -250,27 +304,10 @@ class Crawler:
             "disclosureIndexList": []
         }
         
-        try:
-            response = self.session.post(
-                api_url,
-                json=payload,
-                timeout=self.timeout
-            )
-            
-            if response.ok:
-                data = response.json()
-                if isinstance(data, list):
-                    announcements = self._parse_company_announcements(data, limit, fetch_attachments)
-                    logger.info(f"Fetched {len(announcements)} company announcements from API")
-                    return announcements
-                else:
-                    logger.warning(f"Unexpected API response format: {type(data)}")
-            else:
-                logger.error(f"API request failed with status {response.status_code}")
-        except Exception as e:
-            logger.error(f"Error fetching company announcements: {e}")
-        
-        return []
+        data = self._query_range("/tr/api/disclosure/members/byCriteria", payload, from_date, to_date)
+        announcements = self._parse_company_announcements(data, limit, fetch_attachments)
+        logger.info(f"Fetched {len(announcements)} company announcements from API")
+        return announcements
     
     def _parse_company_announcements(self, data: list, limit: Optional[int], fetch_attachments: bool = False) -> List[Dict]:
         """Parse company announcement API response.
@@ -313,7 +350,7 @@ class Crawler:
             detail_pdf_url = f"{self.root_url}/tr/api/BildirimPdf/{disclosure_index}"
             
             # Check for attachments
-            attachment_count = item.get("attachmentCount", 0)
+            attachment_count = item.get("attachmentCount") or 0
             has_attachment = attachment_count > 0
             attachment_pdf_urls = []
             
@@ -322,24 +359,11 @@ class Crawler:
                 attachment_pdf_urls = self._fetch_attachment_urls(str(disclosure_index))
             
             # Extract company code from stockCodes (string field)
-            stock_codes = item.get("stockCodes")
-            company_code = None
-            if stock_codes:
-                # stockCodes is a string, might be comma-separated
-                if isinstance(stock_codes, str):
-                    # Take first code if multiple
-                    company_code = stock_codes.split(",")[0].strip()
-                else:
-                    company_code = str(stock_codes)
+            stock_codes = _split_codes(item.get("stockCodes"))
+            company_code = stock_codes[0] if stock_codes else None
             
             # Extract related companies from relatedStocks
-            related_stocks = item.get("relatedStocks")
-            related_companies = []
-            if related_stocks:
-                if isinstance(related_stocks, list):
-                    related_companies = related_stocks
-                elif isinstance(related_stocks, str):
-                    related_companies = [related_stocks]
+            related_companies = _split_codes(item.get("relatedStocks"))
             
             announcement = {
                 "announcement_id": str(disclosure_index),
@@ -361,6 +385,28 @@ class Crawler:
             logger.error(f"Error extracting company announcement from API item: {e}")
             return None
     
+    def _fetch_attachment_urls_from_api(self, announcement_id: str) -> List[str]:
+        """Read attachment URLs from the JSON detail endpoint (empty list if unavailable)."""
+        self._enforce_rate_limit()
+        try:
+            response = self.session.get(
+                f"{self.root_url}/tr/api/notification/attachment-detail/{announcement_id}",
+                timeout=self.timeout
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.debug(f"Attachment detail unavailable for announcement {announcement_id}: {e}")
+            return []
+        
+        urls = []
+        for detail in data if isinstance(data, list) else [data]:
+            attachments = detail.get("attachments") if isinstance(detail, dict) else None
+            for attachment in attachments or []:
+                if attachment.get("objId"):
+                    urls.append(f"{self.root_url}/tr/api/file/download/{attachment['objId']}")
+        return urls
+    
     def _fetch_attachment_urls(self, announcement_id: str, max_retries: int = 2) -> List[str]:
         """Fetch all PDF attachment URLs from announcement detail page.
         
@@ -371,8 +417,12 @@ class Crawler:
         Returns:
             List of PDF attachment URLs (empty list if none found)
         """
+        attachment_urls = self._fetch_attachment_urls_from_api(announcement_id)
+        if attachment_urls:
+            return attachment_urls
+        
+        # Fall back to the links on the announcement page
         url = f"{self.root_url}/tr/Bildirim/{announcement_id}"
-        attachment_urls = []
         
         for attempt in range(max_retries + 1):
             try:
