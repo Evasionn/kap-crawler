@@ -163,7 +163,6 @@ class Crawler:
             fund_type_list = ["YF"]  # Default to Yatırım Fonları
         
         payload = {
-            "fundTypeList": fund_type_list,
             "mkkMemberOidList": [],
             "fundOidList": [],
             "passiveFundOidList": [],
@@ -175,7 +174,16 @@ class Crawler:
             "srcCategory": ""
         }
         
-        data = self._query_range("/tr/api/disclosure/funds/byCriteria", payload, from_date, to_date)
+        # KAP only applies the first entry of fundTypeList, so each type needs its own query
+        data = []
+        for fund_type in fund_type_list:
+            data.extend(self._query_range(
+                "/tr/api/disclosure/funds/byCriteria",
+                {**payload, "fundTypeList": [fund_type]},
+                from_date,
+                to_date
+            ))
+        data.sort(key=lambda item: item.get("disclosureIndex") or 0, reverse=True)
         announcements = self._parse_fund_announcements(data, limit, fetch_attachments)
         logger.info(f"Fetched {len(announcements)} fund announcements from API")
         return announcements

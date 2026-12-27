@@ -172,6 +172,19 @@ class TestCrawler:
         assert {int(a["announcement_id"]) for a in announcements} == set(rows.values())
         assert len(announcements) == len(rows)
     
+    def test_each_fund_type_is_queried(self):
+        """KAP ignores all but the first fund type of a query."""
+        ids = {"YF": 1, "EYF": 2, "BYF": 3}
+        crawler = Crawler()
+        crawler.session = Mock()
+        crawler.session.post.side_effect = lambda url, json, timeout: json_response(
+            [{"disclosureIndex": ids[json["fundTypeList"][0]]}]
+        )
+        announcements = crawler.fetch_fund_announcements(
+            from_date="2025-12-01", to_date="2025-12-02", fund_type_list=["YF", "EYF", "BYF"]
+        )
+        assert [a["announcement_id"] for a in announcements] == ["3", "2", "1"]
+    
     def test_null_attachment_count_and_related_codes(self):
         """Null counts are kept as 0 and combined codes are split."""
         ann = Crawler()._extract_fund_announcement({
