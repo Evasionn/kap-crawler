@@ -15,7 +15,7 @@ def no_sleep():
 
 
 def json_response(data, ok=True, status_code=200):
-    response = Mock(ok=ok, status_code=status_code)
+    response = Mock(ok=ok, status_code=status_code, headers={})
     response.json.return_value = data
     return response
 
@@ -36,6 +36,7 @@ class TestCrawler:
         # Mock API response
         mock_response = Mock()
         mock_response.ok = True
+        mock_response.status_code = 200
         mock_response.json.return_value = [
             {
                 "publishDate": "05.12.2025 22:17:35",
@@ -50,7 +51,7 @@ class TestCrawler:
         ]
         crawler = Crawler()
         crawler.session = Mock()
-        crawler.session.post.return_value = mock_response
+        crawler.session.request.return_value = mock_response
         announcements = crawler.fetch_fund_announcements(
             from_date="2024-12-06",
             to_date="2025-12-06",
@@ -66,6 +67,7 @@ class TestCrawler:
         # Mock API response
         mock_response = Mock()
         mock_response.ok = True
+        mock_response.status_code = 200
         mock_response.json.return_value = [
             {
                 "publishDate": "06.12.2025 14:29:07",
@@ -80,7 +82,7 @@ class TestCrawler:
         ]
         crawler = Crawler()
         crawler.session = Mock()
-        crawler.session.post.return_value = mock_response
+        crawler.session.request.return_value = mock_response
         announcements = crawler.fetch_company_announcements(
             from_date="2024-12-06",
             to_date="2025-12-06",
@@ -141,7 +143,7 @@ class TestCrawler:
         """A KAP failure must not look like an empty result."""
         crawler = Crawler()
         crawler.session = Mock()
-        crawler.session.post.return_value = response
+        crawler.session.request.return_value = response
         with pytest.raises(KapApiError):
             crawler.fetch_fund_announcements(from_date="2025-12-01", to_date="2025-12-02")
     
@@ -149,7 +151,7 @@ class TestCrawler:
         """A temporary failure is retried."""
         crawler = Crawler()
         crawler.session = Mock()
-        crawler.session.post.side_effect = [
+        crawler.session.request.side_effect = [
             json_response(None, ok=False, status_code=503),
             json_response([{"disclosureIndex": 1}]),
         ]
@@ -160,24 +162,85 @@ class TestCrawler:
         monkeypatch.setattr(kap.crawler, "MAX_RESULTS_PER_QUERY", 5)
         rows = {f"2025-{month:02d}-{day:02d}": month * 100 + day for month in (11, 12) for day in range(1, 31)}
         
-        def post(url, json, timeout):
+        def post(method, url, json, timeout):
             matching = [{"disclosureIndex": index} for day, index in rows.items()
                         if json["fromDate"] <= day <= json["toDate"]]
             return json_response(matching[:5])
         
         crawler = Crawler()
         crawler.session = Mock()
-        crawler.session.post.side_effect = post
+        crawler.session.request.side_effect = post
         announcements = crawler.fetch_company_announcements(from_date="2025-11-01", to_date="2025-12-31")
         assert {int(a["announcement_id"]) for a in announcements} == set(rows.values())
         assert len(announcements) == len(rows)
+    
+    @pytest.fixture
+    def capped_day(self, monkeypatch):
+        """KAP with 4 members that publish 3 announcements each on one day, and a cap of 7 rows."""
+        monkeypatch.setattr(kap.crawler, "MAX_RESULTS_PER_QUERY", 7)
+        rows = [(f"m{member}", member * 10 + n) for member in range(4) for n in range(3)]
+        
+        def request(method, url, timeout, json=None):
+            if method == "GET":
+                members = ["m0", "m1", "m2"] if url.endswith("/A") else ["m3"]
+                return json_response([{"mkkMemberOid": member} for member in members])
+            wanted = json["mkkMemberOidList"]
+            return json_response([{"disclosureIndex": i} for m, i in rows if not wanted or m in wanted][:7])
+        
+        crawler = Crawler()
+        crawler.session = Mock()
+        crawler.session.request.side_effect = request
+        return crawler, {i for _, i in rows}
+    
+    def test_capped_day_is_split_by_member(self, capped_day):
+        """A single day above the row cap is fetched per group of members."""
+        crawler, expected = capped_day
+        announcements = crawler.fetch_fund_announcements(from_date="2026-07-08", to_date="2026-07-08")
+        # Index 0 has no valid announcement id
+        assert {int(a["announcement_id"]) for a in announcements} == expected - {0}
+        assert crawler.missing_ranges == []
+    
+    def test_incomplete_member_list_is_reported(self, capped_day):
+        """Rows of a member outside the list show that the split day may be incomplete."""
+        crawler, _ = capped_day
+        crawler._member_oids["PYS"] = ["m1", "m2"]
+        crawler.fetch_fund_announcements(from_date="2026-07-08", to_date="2026-07-08")
+        assert [m["from_date"] for m in crawler.missing_ranges] == ["2026-07-08"]
+    
+    def test_waits_when_rate_limited(self):
+        """A 429 answer is waited out."""
+        crawler = Crawler()
+        crawler.session = Mock()
+        limited = json_response(None, ok=False, status_code=429)
+        crawler.session.request.side_effect = [limited, limited, limited, json_response([{"disclosureIndex": 1}])]
+        with patch("kap.crawler.time.sleep") as sleep:
+            announcements = crawler.fetch_fund_announcements(from_date="2025-12-01", to_date="2025-12-02")
+        assert len(announcements) == 1
+        assert [call.args[0] for call in sleep.call_args_list].count(70) == 3
+        assert crawler.missing_ranges == []
+    
+    def test_ranges_lost_to_rate_limit_are_reported(self):
+        """Fetched windows are kept, and every window that was not fetched is listed."""
+        def request(method, url, json, timeout):
+            if json["toDate"] == "2025-12-31":
+                return json_response([{"disclosureIndex": 1}])
+            return json_response(None, ok=False, status_code=429)
+        
+        crawler = Crawler()
+        crawler.session = Mock()
+        crawler.session.request.side_effect = request
+        announcements = crawler.fetch_company_announcements(from_date="2025-10-03", to_date="2025-12-31")
+        assert len(announcements) == 1
+        assert [(m["from_date"], m["to_date"]) for m in crawler.missing_ranges] == [
+            ("2025-11-02", "2025-12-01"), ("2025-10-03", "2025-11-01"),
+        ]
     
     def test_each_fund_type_is_queried(self):
         """KAP ignores all but the first fund type of a query."""
         ids = {"YF": 1, "EYF": 2, "BYF": 3}
         crawler = Crawler()
         crawler.session = Mock()
-        crawler.session.post.side_effect = lambda url, json, timeout: json_response(
+        crawler.session.request.side_effect = lambda method, url, json, timeout: json_response(
             [{"disclosureIndex": ids[json["fundTypeList"][0]]}]
         )
         announcements = crawler.fetch_fund_announcements(

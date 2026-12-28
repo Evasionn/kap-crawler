@@ -16,10 +16,23 @@ logger = logging.getLogger(__name__)
 MAX_RESULTS_PER_QUERY = 2000
 # Longest date range sent in a single query.
 MAX_WINDOW_DAYS = 30
+# KAP blocks a client that sends too many queries for about a minute.
+RATE_LIMIT_WAIT_SECONDS = 70
+MAX_RATE_LIMIT_WAITS = 5
 
 
 class KapApiError(Exception):
     """KAP could not be reached or answered with something unusable."""
+
+
+class KapRateLimitError(KapApiError):
+    """KAP kept answering 429 Too Many Requests after all waits."""
+
+
+def _retry_after_seconds(response) -> int:
+    """Seconds to wait after a 429 answer."""
+    value = response.headers.get("Retry-After") or ""
+    return int(value) if value.isdigit() else RATE_LIMIT_WAIT_SECONDS
 
 
 def _split_codes(value) -> List[str]:
@@ -54,6 +67,10 @@ class Crawler:
         self.request_delay = request_delay
         self.timeout = timeout
         self.last_request_time = 0.0
+        # What the last fetch_*_announcements call could not get, as dictionaries
+        # with from_date, to_date, query and reason
+        self.missing_ranges: List[Dict] = []
+        self._member_oids: Dict[str, List[str]] = {}
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -70,23 +87,29 @@ class Crawler:
             time.sleep(self.request_delay - elapsed)
         self.last_request_time = time.time()
     
-    def _post_criteria(self, path: str, payload: Dict, max_retries: int = 2) -> List[Dict]:
-        """POST a byCriteria query and return its rows.
+    def _request_json(self, method: str, path: str, max_retries: int = 2, **kwargs) -> List[Dict]:
+        """Send a request and return the JSON list KAP answers with.
+        
+        Waits when KAP limits the request rate, and retries other failures.
         
         Raises:
+            KapRateLimitError: If KAP still limits the rate after all waits
             KapApiError: If no valid answer was received after all retries
         """
-        error = ""
-        for attempt in range(max_retries + 1):
-            if attempt:
-                time.sleep(5 * attempt)
+        failures = 0
+        waits = 0
+        while True:
             self._enforce_rate_limit()
             try:
-                response = self.session.post(
-                    f"{self.root_url}{path}",
-                    json=payload,
-                    timeout=self.timeout
-                )
+                response = self.session.request(method, f"{self.root_url}{path}", timeout=self.timeout, **kwargs)
+                if response.status_code == 429:
+                    if waits >= MAX_RATE_LIMIT_WAITS:
+                        raise KapRateLimitError(f"KAP query {path} failed: rate limited (HTTP 429)")
+                    waits += 1
+                    seconds = _retry_after_seconds(response)
+                    logger.warning(f"Rate limited by KAP, waiting {seconds} seconds ({waits}/{MAX_RATE_LIMIT_WAITS})")
+                    time.sleep(seconds)
+                    continue
                 if response.ok:
                     data = response.json()
                     if isinstance(data, list):
@@ -96,15 +119,75 @@ class Crawler:
                     error = f"HTTP {response.status_code}"
             except (requests.RequestException, ValueError) as e:
                 error = str(e)
-            logger.warning(f"KAP query {path} failed (attempt {attempt + 1}/{max_retries + 1}): {error}")
-        raise KapApiError(f"KAP query {path} failed: {error}")
+            failures += 1
+            logger.warning(f"KAP query {path} failed (attempt {failures}/{max_retries + 1}): {error}")
+            if failures > max_retries:
+                raise KapApiError(f"KAP query {path} failed: {error}")
+            time.sleep(5 * failures)
     
-    def _query_range(self, path: str, payload: Dict, from_date: str, to_date: str) -> List[Dict]:
-        """Query a date range in windows, splitting any window that hits the row cap."""
+    def _get_member_oids(self, member_type: str) -> List[str]:
+        """Get the ids of all active and passive members of a type."""
+        if member_type not in self._member_oids:
+            members = []
+            for state in ("A", "P"):
+                members.extend(self._request_json("GET", f"/tr/api/company/items/{member_type}/{state}"))
+            oids = [member.get("mkkMemberOid") for member in members]
+            self._member_oids[member_type] = list(dict.fromkeys(oid for oid in oids if oid))
+        return self._member_oids[member_type]
+    
+    def _query_by_members(self, path: str, payload: Dict, member_type: str) -> Dict:
+        """Query a capped day per group of members, halving each group that hits the cap.
+        
+        Returns:
+            Rows by disclosure index
+            
+        Raises:
+            KapApiError: If a query failed, or a single member hits the cap on its own
+        """
+        rows = {}
+        groups = [self._get_member_oids(member_type)]
+        while groups:
+            group = groups.pop()
+            data = self._request_json("POST", path, json={**payload, "mkkMemberOidList": group})
+            if len(data) >= MAX_RESULTS_PER_QUERY:
+                if len(group) < 2:
+                    raise KapApiError("a single member has more rows than KAP returns")
+                middle = len(group) // 2
+                groups.extend([group[:middle], group[middle:]])
+                continue
+            rows.update((item.get("disclosureIndex"), item) for item in data)
+        return rows
+    
+    def _add_missing_range(self, start, end, query: str, reason: str):
+        logger.error(f"KAP announcements are missing from {start} to {end} ({query}): {reason}")
+        self.missing_ranges.append({
+            "from_date": start.isoformat(),
+            "to_date": end.isoformat(),
+            "query": query,
+            "reason": reason,
+        })
+    
+    def _query_range(
+        self,
+        path: str,
+        payload: Dict,
+        from_date: str,
+        to_date: str,
+        member_type: str,
+        query: str
+    ) -> List[Dict]:
+        """Query a date range in windows, splitting any window that hits the row cap.
+        
+        A window that fails is added to missing_ranges and the others are still returned.
+        
+        Args:
+            member_type: Type of the members publishing these announcements, used to split a capped day
+            query: Name of the query in missing_ranges
+        """
         start = datetime.strptime(from_date, "%Y-%m-%d").date()
         end = datetime.strptime(to_date, "%Y-%m-%d").date()
         
-        # Newest window first, so that callers using a limit get the latest rows
+        # Newest window last, because windows are taken from the end
         windows = []
         while start <= end:
             window_end = min(start + timedelta(days=MAX_WINDOW_DAYS - 1), end)
@@ -114,21 +197,41 @@ class Crawler:
         rows = {}
         while windows:
             window_start, window_end = windows.pop()
-            data = self._post_criteria(path, {
+            window_payload = {
                 **payload,
                 "fromDate": window_start.isoformat(),
                 "toDate": window_end.isoformat(),
-            })
-            if len(data) >= MAX_RESULTS_PER_QUERY:
-                if window_start < window_end:
+            }
+            try:
+                data = self._request_json("POST", path, json=window_payload)
+                capped = len(data) >= MAX_RESULTS_PER_QUERY
+                if capped and window_start < window_end:
                     middle = window_start + (window_end - window_start) // 2
                     windows.append((window_start, middle))
                     windows.append((middle + timedelta(days=1), window_end))
                     continue
-                logger.warning(f"KAP row cap reached for the single day {window_start}, some rows are missing")
-            for item in data:
-                rows[item.get("disclosureIndex")] = item
+                
+                day_rows = {item.get("disclosureIndex"): item for item in data}
+                # Kept even if the split below fails
+                rows.update(day_rows)
+                if capped:
+                    split_rows = self._query_by_members(path, window_payload, member_type)
+                    rows.update(split_rows)
+                    if day_rows.keys() - split_rows.keys():
+                        raise KapApiError("the member list does not cover all announcements of a capped day")
+            except KapApiError as e:
+                self._add_missing_range(window_start, window_end, query, str(e))
+                if isinstance(e, KapRateLimitError):
+                    # KAP is still blocking, the remaining windows would fail as well
+                    for remaining_start, remaining_end in reversed(windows):
+                        self._add_missing_range(remaining_start, remaining_end, query, str(e))
+                    break
         return list(rows.values())
+    
+    def _raise_if_nothing_fetched(self, data: List[Dict]):
+        """A failure without any rows must not look like an empty result."""
+        if self.missing_ranges and not data:
+            raise KapApiError(self.missing_ranges[0]["reason"])
     
     def fetch_fund_announcements(
         self,
@@ -151,7 +254,7 @@ class Crawler:
             List of fund announcement dictionaries
         
         Raises:
-            KapApiError: If KAP could not be queried
+            KapApiError: If nothing could be fetched. A partial failure is listed in missing_ranges.
         """
         # Set default dates if not provided
         if to_date is None:
@@ -175,14 +278,18 @@ class Crawler:
         }
         
         # KAP only applies the first entry of fundTypeList, so each type needs its own query
+        self.missing_ranges = []
         data = []
         for fund_type in fund_type_list:
             data.extend(self._query_range(
                 "/tr/api/disclosure/funds/byCriteria",
                 {**payload, "fundTypeList": [fund_type]},
                 from_date,
-                to_date
+                to_date,
+                member_type="PYS",
+                query=f"funds {fund_type}"
             ))
+        self._raise_if_nothing_fetched(data)
         data.sort(key=lambda item: item.get("disclosureIndex") or 0, reverse=True)
         announcements = self._parse_fund_announcements(data, limit, fetch_attachments)
         logger.info(f"Fetched {len(announcements)} fund announcements from API")
@@ -281,7 +388,7 @@ class Crawler:
             List of company announcement dictionaries
         
         Raises:
-            KapApiError: If KAP could not be queried
+            KapApiError: If nothing could be fetched. A partial failure is listed in missing_ranges.
         """
         # Set default dates if not provided
         if to_date is None:
@@ -312,7 +419,16 @@ class Crawler:
             "disclosureIndexList": []
         }
         
-        data = self._query_range("/tr/api/disclosure/members/byCriteria", payload, from_date, to_date)
+        self.missing_ranges = []
+        data = self._query_range(
+            "/tr/api/disclosure/members/byCriteria",
+            payload,
+            from_date,
+            to_date,
+            member_type=member_type,
+            query=f"members {member_type}"
+        )
+        self._raise_if_nothing_fetched(data)
         announcements = self._parse_company_announcements(data, limit, fetch_attachments)
         logger.info(f"Fetched {len(announcements)} company announcements from API")
         return announcements
